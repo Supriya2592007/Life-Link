@@ -4,6 +4,7 @@ pydantic
 email-validator
 python-dotenv
 google-genai
+groq
 motor
 pymongo
 python-multipart
