@@ -197,6 +197,11 @@ export const HOSPITAL_BLOOD_REQUESTS = [
 // stored per-user in MongoDB and fetched via /api/emergency/contacts
 // (see client/src/services/api.js and server/routers/emergency.py).
 
+export const DEFAULT_EMERGENCY_LOCATION = {
+  lat: 16.9891,
+  lng: 82.2475,
+};
+
 export const TRAUMA_CENTER = {
   name: "Government General Hospital — Trauma & Emergency Unit",
   distance: "4.0 km",

@@ -1,9 +1,11 @@
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, EmailStr, Field
 from datetime import datetime
+import re
 from typing import Optional
 
 from config.db import get_db
+from services.passwords import hash_password, is_password_hash, verify_password
 
 router = APIRouter(prefix="/api/auth", tags=["Authentication"])
 
@@ -78,37 +80,68 @@ async def login(req: LoginRequest):
             },
         }
 
-    # Hospital/Admin Demo bypass
-    if req.role in ["hospital", "admin"]:
+    if req.role in ["hospital", "hospital_staff", "admin"]:
         if req.role == "admin" and req.email in ["admin", "admin@lifelink.com"] and req.password in ["admin@108", "Admin@2026"]:
             return {
                 "token": "admin_session_token",
                 "user": {"id": "admin_1", "username": "System Admin", "role": "admin"}
             }
-        if req.role == "hospital" and req.email in ["hospital", "hospital@lifelink.com"] and req.password in ["hospital@108", "Hospital@2026"]:
-            return {
-                "token": "hospital_session_token",
-                "user": {"id": "hosp_1", "username": "City Hospital Staff", "role": "hospital"}
-            }
 
+        identifier = req.email.strip()
+        identifier_match = {"$regex": f"^{re.escape(identifier)}$", "$options": "i"}
         staff_user = await db.users.find_one({
-            "$or": [{"email": req.email}, {"username": req.email}],
-            "password": req.password,
-            "role": req.role,
+            "$or": [{"email": identifier_match}, {"username": identifier_match}],
+            "role": {"$in": ["hospital", "hospital_staff"]},
         })
         if staff_user:
+            stored_password = staff_user.get("password_hash") or staff_user.get("password", "")
+            if not verify_password(req.password, stored_password):
+                raise HTTPException(status_code=401, detail="Invalid credentials")
+
+            if not is_password_hash(stored_password):
+                await db.users.update_one(
+                    {"_id": staff_user["_id"]},
+                    {
+                        "$set": {"password": hash_password(req.password)},
+                        "$unset": {"password_hash": ""},
+                    },
+                )
+
+            email = str(staff_user.get("email") or identifier).strip().lower()
+            email_match = {"$regex": f"^{re.escape(email)}$", "$options": "i"}
+            hospital = await db.hospitals.find_one({
+                "$or": [
+                    {"staff_email": email_match},
+                    {"staffEmail": email_match},
+                    {"email": email_match},
+                ]
+            })
+            linked_hospital_id = staff_user.get("hospital_id") or staff_user.get("hospitalId")
+            if hospital:
+                linked_hospital_id = str(hospital["_id"])
+            hospital_id = str(linked_hospital_id) if linked_hospital_id is not None else None
+            if hospital_id:
+                await db.users.update_one(
+                    {"_id": staff_user["_id"]},
+                    {"$set": {
+                        "role": "hospital_staff",
+                        "hospital_id": hospital_id,
+                        "hospitalId": hospital_id,
+                    }},
+                )
             return {
                 "token": f"token_{str(staff_user['_id'])}",
                 "user": {
                     "id": str(staff_user["_id"]),
                     "username": staff_user.get("username", ""),
-                    "email": staff_user.get("email", ""),
+                    "email": str(staff_user.get("email", "")).strip().lower(),
                     "address": staff_user.get("address", ""),
-                    "role": staff_user.get("role", req.role),
-                    "hospitalId": staff_user.get("hospitalId"),
+                    "role": "hospital_staff",
+                    "hospitalId": hospital_id,
+                    "hospital_id": hospital_id,
                 },
             }
-        raise HTTPException(status_code=401, detail="Invalid administrator credentials")
+        raise HTTPException(status_code=401, detail="Invalid credentials")
 
     # Normal user check in 'users' collection
     user = await db.users.find_one({

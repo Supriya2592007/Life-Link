@@ -14,8 +14,13 @@ export async function analyzeSymptomsAPI(text, language = "en") {
 }
 
 // 2. Fetch Nearby Hospitals with distance
-export async function getHospitalsAPI(lat = 13.8285, lng = 77.4913, search = "") {
-  const query = new URLSearchParams({ lat, lng, search }).toString();
+export async function getHospitalsAPI(lat = 16.9891, lng = 82.2475, search = "", availableOnly = false) {
+  const query = new URLSearchParams({
+    lat,
+    lng,
+    search,
+    ...(availableOnly ? { available_only: "true" } : {}),
+  }).toString();
   const res = await fetch(`${API_BASE_URL}/hospitals?${query}`);
   if (!res.ok) throw new Error("Failed to fetch hospitals");
   return res.json();
@@ -135,6 +140,22 @@ export async function triggerEmergencyAlertAPI(lat, lng, message) {
   });
   if (!res.ok) throw new Error("Failed to log emergency");
   return res.json();
+}
+
+export async function sendHospitalAlertAPI(alert) {
+  let res;
+  try {
+    res = await fetch(`${API_BASE_URL}/emergency/hospital-alert`, {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify(alert),
+    });
+  } catch {
+    throw new Error("The hospital alert service is unavailable. Please check your connection and retry.");
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail || "Failed to send the hospital alert.");
+  return data;
 }
 
 // ---------------------------------------------------------------------

@@ -8,3 +8,7 @@ def calculate_distance_km(lat1: float, lon1: float, lat2: float, lon2: float) ->
     a = math.sin(dlat / 2)**2 + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(dlon / 2)**2
     c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
     return round(R * c, 2)
+
+
+def estimate_travel_time_minutes(distance_km: float) -> int:
+    return max(1, math.ceil(distance_km * 60 / 30))

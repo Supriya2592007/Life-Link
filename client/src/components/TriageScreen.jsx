@@ -13,9 +13,11 @@ import {
   Image as ImageIcon,
   X,
   MapPin,
+  Navigation,
   Calendar,
   Phone,
 } from "lucide-react";
+import { sendHospitalAlertAPI } from "../services/api";
 
 export default function TriageScreen({ onTriggerEmergency, onSelectHospitalForBooking, currentUser }) {
   const [input, setInput] = useState("");
@@ -28,6 +30,7 @@ export default function TriageScreen({ onTriggerEmergency, onSelectHospitalForBo
   const [showEmergencyModal, setShowEmergencyModal] = useState(false);
   const [emergencyBookingState, setEmergencyBookingState] = useState("idle");
   const [emergencyBookingError, setEmergencyBookingError] = useState("");
+  const [hospitalAlertStatus, setHospitalAlertStatus] = useState(null);
   const [error, setError] = useState("");
   const fileInputRef = useRef(null);
 
@@ -79,6 +82,7 @@ export default function TriageScreen({ onTriggerEmergency, onSelectHospitalForBo
 
     setLoading(true);
     setResult(null);
+    setHospitalAlertStatus(null);
     setError("");
 
     const formData = new FormData();
@@ -97,6 +101,74 @@ export default function TriageScreen({ onTriggerEmergency, onSelectHospitalForBo
     }
   };
 
+  const sendHospitalAlert = async (hospital, triageData, location, symptoms) => {
+    const hospitalId = hospital?.id || hospital?._id || hospital?.hospitalId;
+    if (!hospitalId) {
+      setHospitalAlertStatus({ status: "error", error: "No matched hospital ID is available." });
+      return;
+    }
+
+    const targetId = String(hospitalId);
+    setHospitalAlertStatus({ status: "sending", hospitalId: targetId, hospitalName: hospital.name });
+    setResult((current) => current ? {
+      ...current,
+      hospital_alert: { status: "SENDING", hospital_id: targetId, hospital_name: hospital.name },
+    } : current);
+
+    const contact = {
+      name: currentUser?.username || "",
+      phone: currentUser?.phone || "",
+      email: currentUser?.email || undefined,
+    };
+    try {
+      const alert = await sendHospitalAlertAPI({
+        patient_location: {
+          lat: location.lat,
+          lng: location.lng,
+          address: currentUser?.address || undefined,
+        },
+        urgency: triageData.urgency || "Critical",
+        condition_summary: triageData.disease_name || triageData.cause || "Emergency assistance requested",
+        symptoms,
+        guidance: triageData.guidance || "Please provide immediate emergency medical assistance.",
+        contact,
+        hospital: {
+          id: targetId,
+          name: hospital.name,
+          distance: hospital.distance,
+          phone: hospital.phone || "",
+        },
+      });
+      setHospitalAlertStatus({
+        status: "sent",
+        hospitalId: targetId,
+        hospitalName: alert.hospital_name || hospital.name,
+        alertId: alert.alert_id,
+      });
+      setResult((current) => current ? {
+        ...current,
+        hospital_alert: { ...alert, hospital_id: targetId },
+      } : current);
+    } catch (alertError) {
+      const message = alertError.message || "Could not send the hospital alert.";
+      setHospitalAlertStatus({
+        status: "error",
+        hospitalId: targetId,
+        hospitalName: hospital.name,
+        error: message,
+      });
+      setResult((current) => current ? {
+        ...current,
+        hospital_alert: {
+          status: "FAILED",
+          hospital_id: targetId,
+          hospital_name: hospital.name,
+          error: message,
+        },
+      } : current);
+    }
+  };
+
   const sendRequest = async (formData, lat, lng) => {
     formData.append("lat", lat);
     formData.append("lng", lng);
@@ -109,10 +181,15 @@ export default function TriageScreen({ onTriggerEmergency, onSelectHospitalForBo
 
       if (!response.ok) throw new Error("Failed to process triage analysis.");
       const data = await response.json();
-      setResult(data);
+      const triageResult = { ...data, patient_location: { lat, lng } };
+      setResult(triageResult);
 
       if (data.triggerEmergency === true) {
         setShowEmergencyModal(true);
+        const nearestHospital = data.suggested_hospitals?.[0];
+        if (nearestHospital) {
+          void sendHospitalAlert(nearestHospital, triageResult, { lat, lng }, input);
+        }
       }
     } catch (err) {
       console.error("Triage request failed:", err);
@@ -341,21 +418,55 @@ export default function TriageScreen({ onTriggerEmergency, onSelectHospitalForBo
             <div className="mt-3 space-y-3">
               {result.suggested_hospitals?.map((h) => {
                 const hospitalId = h.id || h._id || h.hospitalId;
+                const alertIsForHospital = hospitalAlertStatus?.hospitalId === String(hospitalId);
+                const status = alertIsForHospital ? hospitalAlertStatus.status : "idle";
+                const destination = h.lat != null && h.lng != null ? `${h.lat},${h.lng}` : h.address || h.name;
                 return (
-                <div key={hospitalId} className="flex items-center justify-between rounded-lg border border-stone-100 bg-stone-50 p-3">
-                  <div>
-                    <h5 className="text-sm font-semibold text-stone-900">{h.name}</h5>
-                    <p className="mt-0.5 flex items-center gap-1 text-xs text-stone-500">
-                      <MapPin className="h-3 w-3" /> {h.address} · {h.distance}
-                    </p>
+                  <div key={hospitalId || h.name} className="rounded-lg border border-stone-100 bg-stone-50 p-3">
+                    <div className="flex items-center justify-between gap-3">
+                      <div>
+                        <h5 className="text-sm font-semibold text-stone-900">{h.name}</h5>
+                        <p className="mt-0.5 flex items-center gap-1 text-xs text-stone-500">
+                          <MapPin className="h-3 w-3" /> {h.address} · {h.distance}
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap justify-end gap-2">
+                        <a
+                          href={`https://maps.google.com/?daddr=${encodeURIComponent(destination)}`}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="flex items-center gap-1 rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-stone-700 hover:bg-stone-100"
+                        >
+                          <Navigation className="h-3.5 w-3.5" /> Directions
+                        </a>
+                        <button
+                          onClick={() => sendHospitalAlert(h, result, result.patient_location || {}, input)}
+                          disabled={!hospitalId || status === "sending" || status === "sent"}
+                          className="flex items-center gap-1 rounded-lg bg-red-700 px-2.5 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-red-600 disabled:bg-stone-300"
+                        >
+                          {status === "sending" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ShieldAlert className="h-3.5 w-3.5" />}
+                          {status === "sending" ? "Sending..." : status === "sent" ? "Alert sent" : status === "error" ? "Retry Alert" : "Alert Hospital"}
+                        </button>
+                        <button
+                          onClick={() => onSelectHospitalForBooking && hospitalId && onSelectHospitalForBooking({ ...h, id: String(hospitalId) })}
+                          className="flex items-center gap-1 rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-emerald-600"
+                        >
+                          <Calendar className="h-3.5 w-3.5" /> Book
+                        </button>
+                      </div>
+                    </div>
+                    {alertIsForHospital && status === "sending" && (
+                      <p className="mt-2 text-xs font-medium text-amber-700" role="status">Sending emergency alert to {hospitalAlertStatus.hospitalName}...</p>
+                    )}
+                    {alertIsForHospital && status === "sent" && (
+                      <p className="mt-2 text-xs font-medium text-emerald-700" role="status">
+                        Emergency alert sent to {hospitalAlertStatus.hospitalName} · Alert ID: #{hospitalAlertStatus.alertId}
+                      </p>
+                    )}
+                    {alertIsForHospital && status === "error" && (
+                      <p className="mt-2 text-xs font-medium text-red-700" role="alert">{hospitalAlertStatus.error}</p>
+                    )}
                   </div>
-                  <button
-                    onClick={() => onSelectHospitalForBooking && hospitalId && onSelectHospitalForBooking({ ...h, id: String(hospitalId) })}
-                    className="flex items-center gap-1 rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-emerald-600"
-                  >
-                    <Calendar className="h-3.5 w-3.5" /> Book
-                  </button>
-                </div>
                 );
               })}
             </div>
@@ -381,10 +492,33 @@ export default function TriageScreen({ onTriggerEmergency, onSelectHospitalForBo
                 <Phone className="h-5 w-5" /> Call Ambulance (108)
               </a>
               {urgentHospital ? (
-                <button onClick={bookUrgentHospital} disabled={emergencyBookingState === "saving" || emergencyBookingState === "booked"} className="flex w-full items-center justify-center gap-2 rounded-lg bg-emerald-700 px-4 py-3 text-sm font-bold text-white hover:bg-emerald-600 disabled:bg-stone-300">
-                  {emergencyBookingState === "saving" ? <Loader2 className="h-4 w-4 animate-spin" /> : <Calendar className="h-4 w-4" />}
-                  {emergencyBookingState === "booked" ? "Urgent care booked" : `Book urgent care at ${urgentHospital.name}`}
-                </button>
+                <>
+                  {hospitalAlertStatus?.status === "sending" && (
+                    <p className="text-xs font-semibold text-amber-700" role="status">Sending emergency alert to {hospitalAlertStatus.hospitalName}...</p>
+                  )}
+                  {hospitalAlertStatus?.status === "sent" && (
+                    <p className="text-xs font-semibold text-emerald-700" role="status">
+                      Emergency alert sent to {hospitalAlertStatus.hospitalName} · Alert ID: #{hospitalAlertStatus.alertId}
+                    </p>
+                  )}
+                  {hospitalAlertStatus?.status === "error" && (
+                    <p className="text-xs font-semibold text-red-700" role="alert">{hospitalAlertStatus.error}</p>
+                  )}
+                  <div className="grid gap-2 sm:grid-cols-2">
+                    <button
+                      onClick={() => sendHospitalAlert(urgentHospital, result, result.patient_location || {}, input)}
+                      disabled={hospitalAlertStatus?.status === "sending" || hospitalAlertStatus?.status === "sent"}
+                      className="flex w-full items-center justify-center gap-2 rounded-lg bg-red-700 px-4 py-3 text-sm font-bold text-white hover:bg-red-600 disabled:bg-stone-300"
+                    >
+                      {hospitalAlertStatus?.status === "sending" ? <Loader2 className="h-4 w-4 animate-spin" /> : <ShieldAlert className="h-4 w-4" />}
+                      {hospitalAlertStatus?.status === "sent" ? "Alert sent" : hospitalAlertStatus?.status === "error" ? "Retry Alert" : "Alert Hospital"}
+                    </button>
+                    <button onClick={bookUrgentHospital} disabled={emergencyBookingState === "saving" || emergencyBookingState === "booked"} className="flex w-full items-center justify-center gap-2 rounded-lg bg-emerald-700 px-4 py-3 text-sm font-bold text-white hover:bg-emerald-600 disabled:bg-stone-300">
+                      {emergencyBookingState === "saving" ? <Loader2 className="h-4 w-4 animate-spin" /> : <Calendar className="h-4 w-4" />}
+                      {emergencyBookingState === "booked" ? "Urgent care booked" : `Book urgent care at ${urgentHospital.name}`}
+                    </button>
+                  </div>
+                </>
               ) : <p className="rounded-lg bg-amber-50 p-3 text-xs text-amber-800">No nearby high-care hospital was returned. Call 108 immediately.</p>}
               {emergencyBookingError && <p className="text-xs font-medium text-red-700">{emergencyBookingError}</p>}
               {urgentHospital && <p className="flex items-start gap-2 text-xs text-stone-500"><MapPin className="mt-0.5 h-3.5 w-3.5 shrink-0" />{urgentHospital.name} · {urgentHospital.address}</p>}

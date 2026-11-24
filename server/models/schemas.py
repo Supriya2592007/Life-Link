@@ -1,7 +1,7 @@
 from datetime import date as calendar_date, datetime
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, model_validator
-from typing import List, Optional
+from pydantic import AliasChoices, BaseModel, ConfigDict, EmailStr, Field, model_validator
+from typing import List, Literal, Optional
 
 class TriageRequest(BaseModel):
     text: str
@@ -30,8 +30,19 @@ class HospitalCreate(BaseModel):
     available_now: bool = Field(default=True, alias="availableNow")
     rating: Optional[float] = 4.5
     wait_time: Optional[str] = Field(default="15 min", alias="waitTime")
-    staff_email: EmailStr = Field(alias="staffEmail")
-    temporary_password: str = Field(alias="temporaryPassword", min_length=1)
+    staff_email: EmailStr = Field(
+        validation_alias=AliasChoices("staff_email", "staffEmail", "email")
+    )
+    temporary_password: str = Field(
+        min_length=1,
+        validation_alias=AliasChoices(
+            "staff_password",
+            "staffPassword",
+            "password",
+            "temporaryPassword",
+            "temporary_password",
+        ),
+    )
 
 class HospitalUpdate(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
@@ -157,6 +168,37 @@ class EmergencyAlert(BaseModel):
     lat: float
     lng: float
     message: Optional[str] = "Emergency assistance needed"
+
+
+class HospitalAlertLocation(BaseModel):
+    lat: Optional[float] = Field(default=None, ge=-90, le=90)
+    lng: Optional[float] = Field(default=None, ge=-180, le=180)
+    address: Optional[str] = None
+
+
+class HospitalAlertContact(BaseModel):
+    name: Optional[str] = None
+    phone: Optional[str] = None
+    email: Optional[EmailStr] = None
+
+
+class HospitalAlertHospital(BaseModel):
+    id: str = Field(min_length=1)
+    name: str = Field(min_length=1)
+    distance: Optional[str] = None
+    phone: Optional[str] = None
+    email: Optional[EmailStr] = None
+
+
+class HospitalAlertCreate(BaseModel):
+    patient_location: HospitalAlertLocation = Field(default_factory=HospitalAlertLocation)
+    urgency: Literal["Critical", "High", "Medium", "Low"] = "Critical"
+    condition_summary: str = Field(min_length=1, max_length=500)
+    symptoms: str = Field(default="", max_length=4000)
+    guidance: str = Field(default="", max_length=2000)
+    contact: Optional[HospitalAlertContact] = None
+    hospital: HospitalAlertHospital
+
 
 class EmergencyContactCreate(BaseModel):
     # NOTE: user_id is intentionally NOT part of this schema.

@@ -1,4 +1,5 @@
 from datetime import datetime
+import re
 from typing import Literal, Optional
 from uuid import uuid4
 
@@ -9,7 +10,9 @@ from pymongo.errors import DuplicateKeyError
 
 from config.db import db
 from models.schemas import AppointmentCreate, DiscoveryBookingCreate, HospitalBedsUpdate, HospitalBloodRequestCreate, HospitalCreate, HospitalUpdate, SpecialistAvailabilityUpdate, SpecialistCreate, TreatmentCreate
-from services.location_service import calculate_distance_km
+from services.hospital_availability import is_hospital_available
+from services.location_service import calculate_distance_km, estimate_travel_time_minutes
+from services.passwords import hash_password
 
 
 class BookingStatusUpdate(BaseModel):
@@ -40,11 +43,23 @@ def filter_active_treatments(hospital: dict) -> list[dict]:
 
 def serialize_hospital(hospital: dict, lat: float | None = None, lng: float | None = None) -> dict:
     coordinates = hospital.get("coordinates") or []
-    stored_lng = coordinates[0] if len(coordinates) >= 2 else hospital.get("lng")
-    stored_lat = coordinates[1] if len(coordinates) >= 2 else hospital.get("lat")
+    stored_lng = coordinates[0] if isinstance(coordinates, (list, tuple)) and len(coordinates) >= 2 else hospital.get("lng")
+    stored_lat = coordinates[1] if isinstance(coordinates, (list, tuple)) and len(coordinates) >= 2 else hospital.get("lat")
+    try:
+        stored_lat = float(stored_lat) if stored_lat is not None else None
+        stored_lng = float(stored_lng) if stored_lng is not None else None
+    except (TypeError, ValueError):
+        stored_lat = stored_lng = None
+    if stored_lat is not None and (
+        stored_lng is None
+        or not -90 <= stored_lat <= 90
+        or not -180 <= stored_lng <= 180
+    ):
+        stored_lat = stored_lng = None
     distance = None
     if lat is not None and lng is not None and stored_lat is not None and stored_lng is not None:
         distance = calculate_distance_km(lat, lng, stored_lat, stored_lng)
+    eta_minutes = estimate_travel_time_minutes(distance) if distance is not None else None
 
     treatments = filter_active_treatments(hospital)
     prices = []
@@ -75,11 +90,13 @@ def serialize_hospital(hospital: dict, lat: float | None = None, lng: float | No
         "available_beds": hospital.get("available_beds", 0),
         "available_icu_beds": hospital.get("available_icu_beds", hospital.get("icu_beds", 0)),
         "doctor_status": hospital.get("doctor_status", "Available"),
+        "status": hospital.get("status", ""),
         "available_now": hospital.get("available_now", True),
         "rating": hospital.get("rating", 4.5),
         "wait_time": hospital.get("wait_time", "15 min"),
         "distance_km": distance,
         "distance": f"{distance:.1f} km" if distance is not None else "Nearby",
+        "eta_minutes": eta_minutes,
         "starting_price": min(prices) if prices else None,
     }
 
@@ -88,6 +105,23 @@ def parse_object_id(hospital_id: str) -> ObjectId:
     if not ObjectId.is_valid(hospital_id):
         raise HTTPException(status_code=400, detail="Invalid hospital ID")
     return ObjectId(hospital_id)
+
+
+def hospital_id_values(hospital_id: str | ObjectId) -> list:
+    identifier = str(hospital_id)
+    values = [identifier]
+    if ObjectId.is_valid(identifier):
+        values.insert(0, ObjectId(identifier))
+    return values
+
+
+def hospital_id_filter(hospital_id: str | ObjectId) -> dict:
+    return {"_id": {"$in": hospital_id_values(hospital_id)}}
+
+
+def require_admin_access(authorization: Optional[str]) -> None:
+    if authorization != "Bearer admin_session_token":
+        raise HTTPException(status_code=403, detail="Administrator access is required")
 
 
 @router.get("")
@@ -100,6 +134,7 @@ async def get_hospitals(
     location: Optional[str] = Query(default=None),
     max_price: Optional[float] = Query(default=None, ge=0),
     max_starting_price: Optional[float] = Query(default=None, ge=0),
+    available_only: bool = Query(default=False),
 ):
     query = {}
     filters = []
@@ -123,7 +158,11 @@ async def get_hospitals(
     hospitals = []
     price_limit = max_price if max_price is not None else max_starting_price
     async for raw_hospital in db.hospitals.find(query):
+        if available_only and not is_hospital_available(raw_hospital):
+            continue
         hospital = serialize_hospital(raw_hospital, lat, lng)
+        if available_only and lat is not None and lng is not None and hospital["distance_km"] is None:
+            continue
         profiles = [
             item for item in hospital["specialist_profiles"]
             if item.get("active", True) is not False
@@ -179,16 +218,48 @@ async def get_hospitals(
 
 
 async def resolve_hospital_id(hospital_id: Optional[str], authorization: Optional[str]) -> str:
-    if authorization and authorization.startswith("Bearer token_"):
-        user_id = authorization.removeprefix("Bearer token_")
-        user = await db.users.find_one({"_id": ObjectId(user_id)}) if ObjectId.is_valid(user_id) else None
-        if user and user.get("role") == "hospital" and user.get("hospitalId"):
-            if hospital_id and hospital_id != user["hospitalId"]:
-                raise HTTPException(status_code=403, detail="Hospital access is restricted to the linked hospital")
-            return user["hospitalId"]
-    if hospital_id:
-        return hospital_id
-    raise HTTPException(status_code=401, detail="Hospital staff identity is required")
+    if not authorization or not authorization.startswith("Bearer token_"):
+        raise HTTPException(status_code=401, detail="Hospital staff identity is required")
+
+    user_id = authorization.removeprefix("Bearer token_")
+    user = await db.users.find_one({"_id": ObjectId(user_id)}) if ObjectId.is_valid(user_id) else None
+    if not user or user.get("role") not in {"hospital", "hospital_staff"}:
+        raise HTTPException(status_code=403, detail="Hospital staff account required")
+
+    linked_id = user.get("hospital_id") or user.get("hospitalId")
+    email = str(user.get("email", "")).strip().lower()
+    hospital = None
+    if email:
+        email_match = {"$regex": f"^{re.escape(email)}$", "$options": "i"}
+        hospital = await db.hospitals.find_one({
+            "$or": [
+                {"staff_email": email_match},
+                {"staffEmail": email_match},
+                {"email": email_match},
+            ]
+        })
+    if hospital is None and linked_id:
+        hospital = await db.hospitals.find_one(hospital_id_filter(linked_id))
+    if hospital is None:
+        raise HTTPException(status_code=404, detail="Hospital not found")
+
+    resolved_id = str(hospital["_id"])
+    if hospital_id and str(hospital_id) != resolved_id:
+        raise HTTPException(status_code=403, detail="Hospital access is restricted to the linked hospital")
+    if (
+        str(linked_id or "") != resolved_id
+        or user.get("role") != "hospital_staff"
+        or user.get("hospital_id") != resolved_id
+    ):
+        await db.users.update_one(
+            {"_id": user["_id"]},
+            {"$set": {
+                "role": "hospital_staff",
+                "hospital_id": resolved_id,
+                "hospitalId": resolved_id,
+            }},
+        )
+    return resolved_id
 
 
 async def require_hospital_id(hospital_id: Optional[str], authorization: Optional[str]) -> str:
@@ -202,27 +273,51 @@ async def get_my_hospital(
     hospital_id: Optional[str] = Query(default=None),
     authorization: Optional[str] = Header(default=None),
 ):
-    resolved_id = await resolve_hospital_id(hospital_id, authorization)
-    hospital = await db.hospitals.find_one({"_id": parse_object_id(resolved_id)})
+    resolved_id = await require_hospital_id(hospital_id, authorization)
+    hospital = await db.hospitals.find_one(hospital_id_filter(resolved_id))
     if not hospital:
         raise HTTPException(status_code=404, detail="Hospital not found")
     return serialize_hospital(hospital)
 
 
 @router.post("")
-async def add_hospital(hospital: HospitalCreate):
+async def add_hospital(
+    hospital: HospitalCreate,
+    authorization: Optional[str] = Header(default=None),
+):
+    require_admin_access(authorization)
     document = hospital.model_dump()
     staff_email = str(document.pop("staff_email")).strip().casefold()
     temporary_password = document.pop("temporary_password")
     staff_username = hospital.name.strip()
+    email_match = {"$regex": f"^{re.escape(staff_email)}$", "$options": "i"}
     existing_hospital_staff = await db.hospitals.find_one(
-        {"$or": [{"staff_email": staff_email}, {"staff_username": staff_username}]},
-        {"_id": 1, "staff_email": 1, "staff_username": 1},
+        {"$or": [
+            {"staff_email": email_match},
+            {"staffEmail": email_match},
+            {"email": email_match},
+            {"staff_username": staff_username},
+        ]},
+        {"_id": 1, "staff_email": 1, "staffEmail": 1, "email": 1, "staff_username": 1},
     )
     if existing_hospital_staff:
-        if existing_hospital_staff.get("staff_email") == staff_email:
+        existing_email = str(
+            existing_hospital_staff.get("staff_email")
+            or existing_hospital_staff.get("staffEmail")
+            or existing_hospital_staff.get("email")
+            or ""
+        ).strip().casefold()
+        if existing_email == staff_email:
             raise HTTPException(status_code=400, detail="Hospital staff email already exists")
         raise HTTPException(status_code=400, detail="Hospital staff username already exists")
+
+    existing_user = await db.users.find_one({"email": email_match})
+    if existing_user:
+        if existing_user.get("role") not in {"hospital", "hospital_staff"}:
+            raise HTTPException(status_code=409, detail="This email is already used by another account")
+        existing_link = existing_user.get("hospital_id") or existing_user.get("hospitalId")
+        if existing_link and str(existing_link) not in {"", "None"}:
+            raise HTTPException(status_code=409, detail="This staff account is already linked to a hospital")
 
     document["staff_email"] = staff_email
     document["staff_username"] = staff_username
@@ -233,19 +328,31 @@ async def add_hospital(hospital: HospitalCreate):
     created = await db.hospitals.find_one({"_id": result.inserted_id})
     hospital_id = str(result.inserted_id)
     try:
-        await db.users.insert_one({
+        staff_user = {
             "username": staff_username,
             "email": staff_email,
-            "password": temporary_password,
-            "role": "hospital",
+            "password": hash_password(temporary_password),
+            "role": "hospital_staff",
+            "hospital_id": hospital_id,
             "hospitalId": hospital_id,
-            "created_at": datetime.utcnow(),
-        })
+            "updated_at": datetime.utcnow(),
+        }
+        if existing_user:
+            await db.users.update_one(
+                {"_id": existing_user["_id"]},
+                {"$set": staff_user},
+            )
+        else:
+            staff_user["created_at"] = datetime.utcnow()
+            await db.users.insert_one(staff_user)
     except DuplicateKeyError as exc:
         await db.hospitals.delete_one({"_id": result.inserted_id})
         if "email" in str(exc).lower():
             raise HTTPException(status_code=400, detail="Hospital staff email already exists") from exc
         raise HTTPException(status_code=400, detail="Hospital staff username already exists") from exc
+    except Exception:
+        await db.hospitals.delete_one({"_id": result.inserted_id})
+        raise
     return {
         "hospital": serialize_hospital(created),
         "credentials": {"email": staff_email, "temporaryPassword": temporary_password},
@@ -265,10 +372,9 @@ async def get_hospital_bookings(
     hospital_id: str,
     authorization: Optional[str] = Header(default=None),
 ):
-    hospital_id = await resolve_hospital_id(hospital_id, authorization)
-    parse_object_id(hospital_id)
+    hospital_id = await require_hospital_id(hospital_id, authorization)
     bookings = []
-    async for booking in db.bookings.find({"hospitalId": hospital_id}).sort("created_at", -1):
+    async for booking in db.bookings.find({"hospitalId": {"$in": hospital_id_values(hospital_id)}}).sort("created_at", -1):
         bookings.append({
             "id": str(booking["_id"]),
             "userId": booking.get("userId", ""),
@@ -297,9 +403,8 @@ async def update_booking_status(
     if not ObjectId.is_valid(booking_id):
         raise HTTPException(status_code=400, detail="Invalid booking ID")
     booking_filter = {"_id": ObjectId(booking_id)}
-    if authorization and authorization.startswith("Bearer token_"):
-        linked_hospital_id = await resolve_hospital_id(None, authorization)
-        booking_filter["hospitalId"] = linked_hospital_id
+    linked_hospital_id = await require_hospital_id(None, authorization)
+    booking_filter["hospitalId"] = {"$in": hospital_id_values(linked_hospital_id)}
     result = await db.bookings.update_one(
         booking_filter,
         {"$set": {"status": update.status}},
@@ -357,7 +462,10 @@ async def update_hospital(
     hospital: HospitalUpdate,
     authorization: Optional[str] = Header(default=None),
 ):
-    resolved_id = await require_hospital_id(hospital_id, authorization)
+    if authorization == "Bearer admin_session_token":
+        resolved_id = hospital_id
+    else:
+        resolved_id = await require_hospital_id(hospital_id, authorization)
     object_id = parse_object_id(resolved_id)
     updates = {key: value for key, value in hospital.model_dump(exclude_unset=True).items() if value is not None}
     if "lat" in updates or "lng" in updates:
@@ -428,8 +536,8 @@ async def broadcast_hospital_blood_request(
     hospital_id: Optional[str] = Query(default=None),
     authorization: Optional[str] = Header(default=None),
 ):
-    resolved_id = await resolve_hospital_id(hospital_id, authorization)
-    hospital = await db.hospitals.find_one({"_id": parse_object_id(resolved_id)})
+    resolved_id = await require_hospital_id(hospital_id, authorization)
+    hospital = await db.hospitals.find_one(hospital_id_filter(resolved_id))
     if not hospital:
         raise HTTPException(status_code=404, detail="Hospital not found")
     document = request.model_dump(by_alias=False)
@@ -452,18 +560,17 @@ async def get_hospital_queue(
     hospital_id: Optional[str] = Query(default=None),
     authorization: Optional[str] = Header(default=None),
 ):
-    resolved_id = await resolve_hospital_id(hospital_id, authorization)
-    object_id = parse_object_id(resolved_id)
+    resolved_id = await require_hospital_id(hospital_id, authorization)
     bookings = [
         {"id": str(item["_id"]), "type": "booking", **{key: value for key, value in item.items() if key != "_id"}}
-        async for item in db.appointments.find({"hospital_id": resolved_id}).sort("created_at", -1).limit(25)
+        async for item in db.appointments.find({"hospital_id": {"$in": hospital_id_values(resolved_id)}}).sort("created_at", -1).limit(25)
     ]
     new_bookings = [
         {"id": str(item["_id"]), "type": "booking", **{key: value for key, value in item.items() if key != "_id"}}
-        async for item in db.bookings.find({"hospitalId": resolved_id}).sort("created_at", -1).limit(25)
+        async for item in db.bookings.find({"hospitalId": {"$in": hospital_id_values(resolved_id)}}).sort("created_at", -1).limit(25)
     ]
     triage = [
         {"id": str(item["_id"]), "type": "triage", **{key: value for key, value in item.items() if key != "_id"}}
-        async for item in db.triage_requests.find({"hospitalId": resolved_id}).sort("created_at", -1).limit(25)
+        async for item in db.triage_requests.find({"hospitalId": {"$in": hospital_id_values(resolved_id)}}).sort("created_at", -1).limit(25)
     ]
     return sorted(bookings + new_bookings + triage, key=lambda item: item.get("created_at", datetime.min), reverse=True)[:25]

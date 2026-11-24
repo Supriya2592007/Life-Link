@@ -7,6 +7,7 @@ from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, EmailStr, Field
 
 from config.db import db
+from services.hospital_staff import backfill_hospital_staff_accounts
 
 router = APIRouter(prefix="/api/admin", tags=["Administration"])
 
@@ -71,3 +72,9 @@ async def add_doctor(request: DoctorCreateRequest, authorization: Optional[str] 
         "credentials": {"email": email, "temporaryPassword": password},
         "loginToken": f"doctor_token_{doctor_id}",
     }
+
+
+@router.post("/hospitals/staff/backfill")
+async def backfill_hospital_staff(authorization: Optional[str] = Header(default=None)):
+    require_admin(authorization)
+    return await backfill_hospital_staff_accounts(db, provision_missing=True)

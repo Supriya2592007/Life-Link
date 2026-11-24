@@ -2,17 +2,10 @@ from fastapi import APIRouter, UploadFile, File, Form
 from typing import Optional
 from services.ai_service import analyze_symptoms
 from config.db import db
-import math
+from services.hospital_availability import is_hospital_available
+from services.location_service import calculate_distance_km, estimate_travel_time_minutes
 
 router = APIRouter(prefix="/api/triage", tags=["AI Triage"])
-
-def calculate_distance(lat1, lon1, lat2, lon2):
-    R = 6371.0
-    dlat = math.radians(lat2 - lat1)
-    dlon = math.radians(lon2 - lon1)
-    a = math.sin(dlat / 2)**2 + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(dlon / 2)**2
-    c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
-    return R * c
 
 @router.post("/analyze")
 async def analyze_symptom_endpoint(
@@ -39,8 +32,8 @@ async def analyze_symptom_endpoint(
 
     # Automated Specialist Hospital Matching
     matched_hospitals = []
-    user_lat = lat or 16.9891
-    user_lng = lng or 82.2475
+    user_lat = lat if lat is not None else 16.9891
+    user_lng = lng if lng is not None else 82.2475
 
     try:
         specialist = triage_result.get("specialist", "General Physician")
@@ -48,6 +41,8 @@ async def analyze_symptom_endpoint(
         hospitals = await cursor.to_list(length=100)
 
         for h in hospitals:
+            if not is_hospital_available(h):
+                continue
             profile_specs = [
                 profile.get("specialization")
                 for profile in h.get("specialist_profiles", [])
@@ -57,7 +52,16 @@ async def analyze_symptom_endpoint(
             coordinates = h.get("coordinates") or []
             h_lng = coordinates[0] if len(coordinates) >= 2 else h.get("lng")
             h_lat = coordinates[1] if len(coordinates) >= 2 else h.get("lat")
-            dist = calculate_distance(user_lat, user_lng, h_lat, h_lng) if h_lat is not None and h_lng is not None else float("inf")
+            if h_lat is None or h_lng is None:
+                continue
+            try:
+                h_lat = float(h_lat)
+                h_lng = float(h_lng)
+            except (TypeError, ValueError):
+                continue
+            if not -90 <= h_lat <= 90 or not -180 <= h_lng <= 180:
+                continue
+            dist = calculate_distance_km(user_lat, user_lng, h_lat, h_lng)
 
             has_specialist = any(specialist.lower() in s.lower() for s in h_specs)
 
@@ -66,15 +70,21 @@ async def analyze_symptom_endpoint(
                 "name": h.get("name", "City Care Hospital"),
                 "address": h.get("address", "Nearby"),
                 "distance": f"{dist:.1f} km",
+                "distance_km": dist,
+                "eta_minutes": estimate_travel_time_minutes(dist),
                 "rating": h.get("rating", 4.5),
                 "waitTime": h.get("wait_time", "15 min"),
                 "availableNow": h.get("available_now", True),
                 "specialists": h_specs,
                 "specializations": h.get("specializations") or h_specs,
-                "hasSpecialist": has_specialist
+                "hasSpecialist": has_specialist,
+                "phone": h.get("phone", ""),
+                "lat": h_lat,
+                "lng": h_lng,
+                "available_now": True,
             })
 
-        matched_hospitals.sort(key=lambda x: (not x["hasSpecialist"], float(x["distance"].replace(" km", ""))))
+        matched_hospitals.sort(key=lambda x: (x["distance_km"], not x["hasSpecialist"]))
     except Exception as err:
         print(f"Hospital matching fallback: {err}")
 

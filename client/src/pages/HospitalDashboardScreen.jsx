@@ -15,13 +15,17 @@ function authHeaders() {
 }
 
 export default function HospitalDashboardScreen({ currentUser, onLogout }) {
-  const hospitalId = currentUser?.hospitalId;
+  const hospitalId = currentUser?.hospital_id || currentUser?.hospitalId;
   const [hospital, setHospital] = useState(null);
   const [beds, setBeds] = useState({ availableBeds: 0, icuBeds: 0, waitTime: "15 min" });
   const [bloodForm, setBloodForm] = useState(initialBloodForm);
   const [queue, setQueue] = useState([]);
   const [bookings, setBookings] = useState([]);
   const [bookingAction, setBookingAction] = useState("");
+  const [emergencyAlerts, setEmergencyAlerts] = useState([]);
+  const [alertsLoading, setAlertsLoading] = useState(true);
+  const [alertsError, setAlertsError] = useState("");
+  const [acknowledgingAlert, setAcknowledgingAlert] = useState("");
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [broadcasting, setBroadcasting] = useState(false);
@@ -59,6 +63,42 @@ export default function HospitalDashboardScreen({ currentUser, onLogout }) {
   };
 
   useEffect(() => { loadDashboard(); }, [hospitalId]);
+
+  useEffect(() => {
+    if (!hospitalId) {
+      setAlertsLoading(false);
+      return undefined;
+    }
+
+    let active = true;
+    let firstLoad = true;
+    const loadEmergencyAlerts = async () => {
+      if (firstLoad) setAlertsLoading(true);
+      try {
+        const response = await fetch("/api/emergency/hospital-alerts", { headers: authHeaders() });
+        const data = await response.json();
+        if (!response.ok) throw new Error(apiError(data, "Could not load emergency alerts."));
+        if (active) {
+          setEmergencyAlerts(Array.isArray(data) ? data : []);
+          setAlertsError("");
+        }
+      } catch (err) {
+        if (active) setAlertsError(err.message);
+      } finally {
+        if (active) {
+          setAlertsLoading(false);
+          firstLoad = false;
+        }
+      }
+    };
+
+    loadEmergencyAlerts();
+    const intervalId = window.setInterval(loadEmergencyAlerts, 15000);
+    return () => {
+      active = false;
+      window.clearInterval(intervalId);
+    };
+  }, [hospitalId]);
 
   const changeBed = (field, amount) => setBeds((current) => ({ ...current, [field]: Math.max(0, Number(current[field]) + amount) }));
 
@@ -108,10 +148,86 @@ export default function HospitalDashboardScreen({ currentUser, onLogout }) {
     } catch (err) { setError(err.message); } finally { setBookingAction(""); }
   };
 
+  const acknowledgeHospitalAlert = async (alertId) => {
+    setAcknowledgingAlert(alertId);
+    setAlertsError("");
+    try {
+      const response = await fetch(`/api/emergency/hospital-alerts/${encodeURIComponent(alertId)}/acknowledge`, {
+        method: "PATCH",
+        headers: authHeaders(),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(apiError(data, "Could not acknowledge the emergency alert."));
+      setEmergencyAlerts((alerts) => alerts.map((alert) => alert.alert_id === alertId
+        ? { ...alert, status: data.status }
+        : alert));
+    } catch (err) {
+      setAlertsError(err.message);
+    } finally {
+      setAcknowledgingAlert("");
+    }
+  };
+
   return <div className="min-h-screen bg-stone-50 text-stone-900"><header className="border-b border-stone-200 bg-white px-6 py-4"><div className="mx-auto flex max-w-5xl items-center justify-between"><div className="flex items-center gap-3"><span className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-700 text-white"><Building2 className="h-5 w-5" /></span><div><p className="text-sm font-bold">LIFE LINK Hospital Portal</p><p className="text-xs text-stone-500">{hospital?.name || currentUser?.username || "Hospital staff"}</p></div></div><button onClick={onLogout} className="flex items-center gap-1.5 rounded-lg border border-stone-300 px-3 py-2 text-xs font-medium"><LogOut className="h-3.5 w-3.5" />Log out</button></div></header>
     <main className="mx-auto max-w-5xl px-6 py-8"><h1 className="text-xl font-semibold">Hospital operations</h1><p className="mt-1 text-sm text-stone-600">Manage live capacity, emergency specialists, and incoming requests.</p>{error && <p className="mt-4 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700">{error}</p>}{notice && <p className="mt-4 flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-700"><CheckCircle2 className="h-4 w-4" />{notice}</p>}{loading ? <div className="flex items-center gap-2 py-12 text-sm text-stone-500"><Loader2 className="h-5 w-5 animate-spin" />Loading dashboard...</div> : hospital && <div className="mt-6 grid gap-5 lg:grid-cols-[1.1fr_0.9fr]"><section className="rounded-xl border border-emerald-100 bg-white p-5 shadow-sm"><h2 className="flex items-center gap-2 text-sm font-semibold"><Activity className="h-4 w-4 text-emerald-700" />Bed availability</h2><div className="mt-4 grid grid-cols-2 gap-3"><BedControl label="General beds" value={beds.availableBeds} onChange={(amount) => changeBed("availableBeds", amount)} /><BedControl label="Available ICU beds" value={beds.icuBeds} onChange={(amount) => changeBed("icuBeds", amount)} /></div><label className="mt-4 block text-xs font-medium text-stone-600">Typical wait time<input value={beds.waitTime} onChange={(e) => setBeds({ ...beds, waitTime: e.target.value })} className="mt-1 w-full rounded-md border border-stone-300 px-3 py-2 text-sm" /></label><button onClick={saveBeds} disabled={saving} className="mt-4 flex items-center gap-2 rounded-lg bg-emerald-700 px-4 py-2.5 text-sm font-semibold text-white disabled:bg-stone-300">{saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4" />}Save Status</button></section>
       <section className="rounded-xl border border-stone-200 bg-white p-5 shadow-sm"><h2 className="text-sm font-semibold">Specialists On-Duty</h2><div className="mt-3 space-y-2">{(hospital.specialists || []).map((specialist) => { const onDuty = hospital.specialist_availability?.[specialist] ?? true; return <div key={specialist} className="flex items-center justify-between rounded-lg border border-stone-100 px-3 py-2.5"><span className="text-sm">{specialist}</span><button onClick={() => toggleSpecialist(specialist)} aria-label={`${specialist} ${onDuty ? "on duty" : "off duty"}`} className={`relative h-6 w-11 rounded-full transition-colors ${onDuty ? "bg-emerald-600" : "bg-stone-300"}`}><span className={`absolute top-1 h-4 w-4 rounded-full bg-white transition-transform ${onDuty ? "left-6" : "left-1"}`} /></button></div>; })}</div></section>
       <section className="rounded-xl border border-red-100 bg-white p-5 shadow-sm"><h2 className="flex items-center gap-2 text-sm font-semibold"><Droplet className="h-4 w-4 text-red-600" fill="currentColor" />Urgent blood broadcast</h2><div className="mt-4 grid grid-cols-2 gap-3"><label className="text-xs font-medium text-stone-600">Blood group<select value={bloodForm.bloodGroup} onChange={(e) => setBloodForm({ ...bloodForm, bloodGroup: e.target.value })} className="mt-1 w-full rounded-md border border-stone-300 px-3 py-2 text-sm">{BLOOD_GROUPS.map((group) => <option key={group}>{group}</option>)}</select></label><label className="text-xs font-medium text-stone-600">Units<select value={bloodForm.units} onChange={(e) => setBloodForm({ ...bloodForm, units: Number(e.target.value) })} className="mt-1 w-full rounded-md border border-stone-300 px-3 py-2 text-sm"><option value="1">1</option><option value="2">2</option><option value="3">3</option></select></label></div><input value={bloodForm.notes} onChange={(e) => setBloodForm({ ...bloodForm, notes: e.target.value })} placeholder="Ward, patient, or contact details" className="mt-3 w-full rounded-md border border-stone-300 px-3 py-2 text-sm" /><button onClick={broadcastBloodRequest} disabled={broadcasting} className="mt-4 flex items-center gap-2 rounded-lg bg-red-700 px-4 py-2.5 text-sm font-semibold text-white disabled:bg-stone-300">{broadcasting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Droplet className="h-4 w-4" />}Broadcast verified request</button></section>
+      <section className="rounded-xl border border-red-200 bg-white p-5 shadow-sm lg:col-span-2">
+        <div className="flex items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-semibold text-red-800">Incoming Emergency Alerts</h2>
+            <p className="mt-1 text-xs text-stone-500">New alerts refresh automatically every 15 seconds.</p>
+          </div>
+          <span className="rounded-full bg-red-50 px-2.5 py-1 text-xs font-semibold text-red-700">{emergencyAlerts.filter((alert) => alert.status === "SENT").length} new</span>
+        </div>
+        {alertsError && <p className="mt-3 rounded-md bg-red-50 p-3 text-xs text-red-700">{alertsError}</p>}
+        {alertsLoading ? (
+          <p className="mt-4 flex items-center gap-2 text-sm text-stone-500"><Loader2 className="h-4 w-4 animate-spin" />Loading emergency alerts...</p>
+        ) : emergencyAlerts.length === 0 ? (
+          <p className="mt-4 rounded-md border border-dashed border-stone-300 py-6 text-center text-sm text-stone-500">No emergency alerts have been received.</p>
+        ) : (
+          <div className="mt-4 grid gap-3 md:grid-cols-2">
+            {emergencyAlerts.map((alert) => {
+              const context = alert.patientContext || {};
+              const location = context.location || {};
+              const contact = context.contact || {};
+              return (
+                <article key={alert.alert_id} className="rounded-lg border border-red-100 bg-red-50/50 p-4">
+                  <div className="flex items-start justify-between gap-3">
+                    <div>
+                      <p className="text-sm font-semibold text-stone-900">{context.condition_summary || "Emergency assistance requested"}</p>
+                      <p className="mt-1 text-xs text-stone-600">{context.urgency || "Critical"} · {alert.timestamp ? new Date(alert.timestamp).toLocaleString() : "Time unavailable"}</p>
+                    </div>
+                    <span className={`shrink-0 rounded-full px-2 py-1 text-[10px] font-bold ${alert.status === "ACKNOWLEDGED" ? "bg-emerald-100 text-emerald-800" : "bg-red-100 text-red-800"}`}>{alert.status || "SENT"}</span>
+                  </div>
+                  {context.symptoms && <p className="mt-3 text-xs leading-5 text-stone-700"><span className="font-semibold">Symptoms:</span> {context.symptoms}</p>}
+                  {context.guidance && <p className="mt-2 text-xs leading-5 text-stone-700"><span className="font-semibold">Guidance:</span> {context.guidance}</p>}
+                  {(location.address || location.lat != null) && <p className="mt-2 text-xs text-stone-600"><span className="font-semibold">Location:</span> {location.address || `${location.lat}, ${location.lng}`}</p>}
+                  {(contact.name || contact.phone || contact.email) && (
+                    <div className="mt-2 text-xs text-stone-600">
+                      <span className="font-semibold">Patient contact:</span> {contact.name || "Patient"}
+                      {contact.phone && <> · <a className="text-emerald-800 underline" href={`tel:${contact.phone}`}>{contact.phone}</a></>}
+                      {contact.email && <> · {contact.email}</>}
+                    </div>
+                  )}
+                  <div className="mt-3 flex items-center justify-between gap-2">
+                    <span className="truncate text-[10px] text-stone-500">Alert ID: #{alert.alert_id}</span>
+                    {alert.status !== "ACKNOWLEDGED" && (
+                      <button
+                        onClick={() => acknowledgeHospitalAlert(alert.alert_id)}
+                        disabled={acknowledgingAlert === alert.alert_id}
+                        className="rounded-md bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white disabled:bg-stone-300"
+                      >
+                        {acknowledgingAlert === alert.alert_id ? "Saving..." : "Acknowledge"}
+                      </button>
+                    )}
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        )}
+      </section>
       <section className="rounded-xl border border-stone-200 bg-white p-5 shadow-sm lg:col-span-2"><h2 className="text-sm font-semibold">Incoming Appointments &amp; Triage Queue</h2><p className="mt-1 text-xs text-stone-500">Live bookings for {hospital.name}.</p>{bookings.length ? <div className="mt-3 grid gap-3 md:grid-cols-2">{bookings.map((booking) => <BookingCard key={booking.id} booking={booking} action={bookingAction} onStatusChange={updateBookingStatus} />)}</div> : <p className="mt-4 rounded-md border border-dashed border-stone-300 py-8 text-center text-sm text-stone-500">No incoming appointments for this hospital.</p>}{queue.length > 0 && <p className="mt-4 text-xs text-stone-500">Additional triage requests received: {queue.filter((item) => item.type === "triage").length}</p>}</section></div>} {hospital && <HospitalCareCatalog hospital={hospital} onSaved={setHospital} />}</main></div>;
 }
 

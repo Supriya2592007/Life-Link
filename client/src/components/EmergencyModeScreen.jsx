@@ -4,7 +4,6 @@ import {
   ArrowLeft,
   Phone,
   ChevronRight,
-  MapPinned,
   Navigation,
   MessageCircle,
   Send,
@@ -17,19 +16,89 @@ import {
   Loader2,
   AlertTriangle,
 } from "lucide-react";
-import { TRAUMA_CENTER } from "../data/constants";
+import { DEFAULT_EMERGENCY_LOCATION } from "../data/constants";
 import {
   getEmergencyContactsAPI,
   addEmergencyContactAPI,
   updateEmergencyContactAPI,
   deleteEmergencyContactAPI,
   triggerEmergencyAlertAPI,
+  getHospitalsAPI,
+  sendHospitalAlertAPI,
 } from "../services/api";
 
 const EMPTY_FORM = { name: "", phone: "", relation: "" };
+const UNAVAILABLE_HOSPITAL_STATES = new Set([
+  "closed",
+  "disabled",
+  "full",
+  "fully booked",
+  "inactive",
+  "maintenance",
+  "offline",
+  "not available",
+  "not currently available",
+  "not accepting patients",
+  "pending",
+  "pending approval",
+  "rejected",
+  "suspended",
+  "unavailable",
+]);
+
+function isAvailableHospital(hospital) {
+  const flag = hospital.available_now ?? hospital.availableNow;
+  const normalizedFlag = String(flag).trim().toLowerCase().replace(/[_-]/g, " ");
+  if (flag === false || UNAVAILABLE_HOSPITAL_STATES.has(normalizedFlag) || ["false", "0", "no"].includes(normalizedFlag)) return false;
+
+  return !["status", "availability", "availability_status", "doctor_status"].some((field) => {
+    const state = String(hospital[field] || "").trim().toLowerCase().replace(/[_-]/g, " ");
+    return UNAVAILABLE_HOSPITAL_STATES.has(state);
+  });
+}
+
+function distanceInKm(lat1, lng1, lat2, lng2) {
+  const radians = (degrees) => (degrees * Math.PI) / 180;
+  const dLat = radians(lat2 - lat1);
+  const dLng = radians(lng2 - lng1);
+  const a = Math.sin(dLat / 2) ** 2
+    + Math.cos(radians(lat1)) * Math.cos(radians(lat2)) * Math.sin(dLng / 2) ** 2;
+  return 6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function sortAvailableHospitals(hospitals, coords) {
+  return hospitals
+    .filter(isAvailableHospital)
+    .map((hospital) => {
+      if (hospital.lat == null || hospital.lng == null || hospital.lat === "" || hospital.lng === "") return null;
+      const lat = Number(hospital.lat);
+      const lng = Number(hospital.lng);
+      if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) return null;
+
+      const distance = distanceInKm(coords.lat, coords.lng, lat, lng);
+      return {
+        ...hospital,
+        distance_km: distance,
+        distance: `${distance.toFixed(1)} km`,
+        eta_minutes: Math.max(1, Math.ceil(distance * 2)),
+      };
+    })
+    .filter(Boolean)
+    .sort((left, right) => left.distance_km - right.distance_km);
+}
+
+function initialEmergencyLocation(user) {
+  if (user?.lat != null && user?.lng != null) {
+    const lat = Number(user.lat);
+    const lng = Number(user.lng);
+    if (Number.isFinite(lat) && Number.isFinite(lng)) return { lat, lng, source: "profile" };
+  }
+  return { ...DEFAULT_EMERGENCY_LOCATION, source: "regional estimate" };
+}
 
 export default function EmergencyModeScreen({ onExit, t, currentUser, triageResult }) {
-  const [coords, setCoords] = useState({ lat: TRAUMA_CENTER.lat, lng: TRAUMA_CENTER.lng, source: "estimated" });
+  const [coords, setCoords] = useState(() => initialEmergencyLocation(currentUser));
+  const [locationReady, setLocationReady] = useState(false);
   const [contacts, setContacts] = useState([]);
   const [contactsLoading, setContactsLoading] = useState(true);
   const [contactsError, setContactsError] = useState("");
@@ -54,7 +123,24 @@ export default function EmergencyModeScreen({ onExit, t, currentUser, triageResu
 
   // Emergency alert logging (fired once per Emergency Mode activation)
   const alertLoggedRef = useRef(false);
+  const autoDispatchStartedRef = useRef(false);
   const [alertStatus, setAlertStatus] = useState("idle"); // idle | logging | logged | error
+  const [nearbyHospitals, setNearbyHospitals] = useState([]);
+  const [hospitalSearchLoading, setHospitalSearchLoading] = useState(false);
+  const [hospitalSearchError, setHospitalSearchError] = useState("");
+  const [hospitalSearchAttempt, setHospitalSearchAttempt] = useState(0);
+  const [batchSending, setBatchSending] = useState(false);
+  const [hospitalAlertStates, setHospitalAlertStates] = useState(() => {
+    const alert = triageResult?.hospital_alert;
+    return alert?.hospital_id ? {
+      [String(alert.hospital_id)]: {
+        status: alert.status === "SENT" ? "sent" : alert.status === "SENDING" ? "sending" : "error",
+        alertId: alert.alert_id,
+        hospitalName: alert.hospital_name,
+        error: alert.error,
+      },
+    } : {};
+  });
 
   const hasUser = Boolean(currentUser?.id);
 
@@ -88,12 +174,16 @@ export default function EmergencyModeScreen({ onExit, t, currentUser, triageResu
             lng: pos.coords.longitude,
             source: "live",
           });
+          setLocationReady(true);
         },
         () => {
-          console.log("Location permission denied. Using estimated location.");
+          setCoords(initialEmergencyLocation(currentUser));
+          setLocationReady(true);
         },
-        { timeout: 4000 }
+        { enableHighAccuracy: true, maximumAge: 60000, timeout: 8000 }
       );
+    } else {
+      setLocationReady(true);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentUser?.id]);
@@ -102,7 +192,7 @@ export default function EmergencyModeScreen({ onExit, t, currentUser, triageResu
   // is activated for this user. Guarded so it only fires once per mount,
   // even under React StrictMode's double-invoke in development.
   useEffect(() => {
-    if (!hasUser || alertLoggedRef.current) return;
+    if (!hasUser || !locationReady || alertLoggedRef.current) return;
     alertLoggedRef.current = true;
 
     const logAlert = async () => {
@@ -119,10 +209,121 @@ export default function EmergencyModeScreen({ onExit, t, currentUser, triageResu
     logAlert();
     // Intentionally run only once when the screen mounts with a user.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hasUser]);
+  }, [hasUser, locationReady, coords.lat, coords.lng]);
 
   const locationLink = `https://maps.google.com/?q=${coords.lat.toFixed(5)},${coords.lng.toFixed(5)}`;
   const fullMessage = `${message}${locationLink}`;
+  const hospitalCandidates = nearbyHospitals;
+
+  const sendHospitalAlert = async (hospital) => {
+    const hospitalId = hospital?.id || hospital?._id || hospital?.hospitalId;
+    if (!hospitalId) {
+      setHospitalSearchError("This nearby hospital cannot receive alerts because its ID is unavailable.");
+      return;
+    }
+
+    const targetId = String(hospitalId);
+    setHospitalAlertStates((current) => ({
+      ...current,
+      [targetId]: { status: "sending", hospitalName: hospital.name },
+    }));
+
+    const contact = {};
+    if (currentUser?.username) contact.name = currentUser.username;
+    if (currentUser?.phone) contact.phone = currentUser.phone;
+    if (currentUser?.email) contact.email = currentUser.email;
+
+    try {
+      const alert = await sendHospitalAlertAPI({
+        patient_location: {
+          lat: coords.lat,
+          lng: coords.lng,
+          address: currentUser?.address || undefined,
+        },
+        urgency: triageResult?.urgency || "Critical",
+        condition_summary: triageResult?.disease_name || "Emergency assistance requested",
+        symptoms: triageResult?.symptoms || message,
+        guidance: triageResult?.guidance || "Please provide immediate emergency medical assistance.",
+        contact: Object.keys(contact).length ? contact : null,
+        hospital: {
+          id: targetId,
+          name: hospital.name,
+          distance: hospital.distance,
+          phone: hospital.phone || "",
+        },
+      });
+      setHospitalAlertStates((current) => ({
+        ...current,
+        [targetId]: {
+          status: "sent",
+          alertId: alert.alert_id,
+          hospitalName: alert.hospital_name || hospital.name,
+        },
+      }));
+    } catch (error) {
+      setHospitalAlertStates((current) => ({
+        ...current,
+        [targetId]: {
+          status: "error",
+          hospitalName: hospital.name,
+          error: error.message || "Could not send the hospital alert.",
+        },
+      }));
+    }
+  };
+
+  const dispatchNearbyHospitalAlerts = async (hospitals = hospitalCandidates) => {
+    const targets = sortAvailableHospitals(hospitals, coords).slice(0, 3);
+    const pending = targets.filter((hospital) => {
+      const hospitalId = String(hospital.id || hospital._id || hospital.hospitalId || "");
+      return hospitalId && !["sending", "sent"].includes(hospitalAlertStates[hospitalId]?.status);
+    });
+    if (!pending.length) return;
+
+    setBatchSending(true);
+    try {
+      await Promise.all(pending.map((hospital) => sendHospitalAlert(hospital)));
+    } finally {
+      setBatchSending(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!locationReady) return undefined;
+
+    let active = true;
+    setHospitalSearchLoading(true);
+    setHospitalSearchError("");
+    getHospitalsAPI(coords.lat, coords.lng, "", true)
+      .then((hospitals) => {
+        if (!active) return;
+        const nearby = sortAvailableHospitals(Array.isArray(hospitals) ? hospitals : [], coords).slice(0, 3);
+        setNearbyHospitals(nearby);
+        if (nearby.length && !autoDispatchStartedRef.current) {
+          autoDispatchStartedRef.current = true;
+          void dispatchNearbyHospitalAlerts(nearby);
+        }
+      })
+      .catch((error) => {
+        if (!active) return;
+        const fallback = sortAvailableHospitals(triageResult?.suggested_hospitals || [], coords).slice(0, 3);
+        setNearbyHospitals(fallback);
+        setHospitalSearchError(error.message || "Could not load available nearby hospitals.");
+        if (fallback.length && !autoDispatchStartedRef.current) {
+          autoDispatchStartedRef.current = true;
+          void dispatchNearbyHospitalAlerts(fallback);
+        }
+      })
+      .finally(() => {
+        if (active) setHospitalSearchLoading(false);
+      });
+
+    return () => {
+      active = false;
+    };
+    // Hospital alert state is read once for the initial auto-dispatch; later retries use current render state.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [coords.lat, coords.lng, locationReady, hospitalSearchAttempt, triageResult]);
 
   // ---- Add contact ----
   const openAddModal = () => {
@@ -271,19 +472,6 @@ export default function EmergencyModeScreen({ onExit, t, currentUser, triageResu
                 )}
               </div>
             </div>
-            {triageResult.suggested_hospitals?.length > 0 && (
-              <div className="mt-4 border-t border-stone-100 pt-3">
-                <p className="text-xs font-bold uppercase tracking-wide text-stone-500">Nearby hospitals from triage</p>
-                <div className="mt-2 space-y-2">
-                  {triageResult.suggested_hospitals.map((hospital) => (
-                    <div key={hospital.id} className="flex items-center justify-between gap-3 rounded-lg bg-stone-50 px-3 py-2 text-xs">
-                      <span className="min-w-0 truncate font-semibold text-stone-700">{hospital.name}</span>
-                      <span className="shrink-0 text-stone-500">{hospital.distance}</span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
           </section>
         )}
 
@@ -304,16 +492,12 @@ export default function EmergencyModeScreen({ onExit, t, currentUser, triageResu
           <ChevronRight className="h-6 w-6" />
         </a>
 
-        {/* Trauma center */}
+        {/* Emergency location */}
         <div className="mt-4 rounded-xl border border-red-400/30 bg-red-900/50 p-4">
           <p className="flex items-center gap-2 text-xs font-medium uppercase tracking-wide text-red-300">
-            <MapPinned className="h-3.5 w-3.5" /> Nearest trauma center
+            <Navigation className="h-3.5 w-3.5" /> Emergency location
           </p>
-          <p className="mt-1.5 font-semibold text-white">{TRAUMA_CENTER.name}</p>
-          <p className="mt-0.5 text-sm text-red-200">
-            {TRAUMA_CENTER.distance} away · ETA {TRAUMA_CENTER.eta}
-          </p>
-          <p className="mt-1 text-xs text-red-300">
+          <p className="mt-2 text-sm text-red-100">
             Your location ({coords.source}): {coords.lat.toFixed(4)}, {coords.lng.toFixed(4)}
           </p>
           {alertStatus === "logged" && (
@@ -326,15 +510,105 @@ export default function EmergencyModeScreen({ onExit, t, currentUser, triageResu
               <AlertTriangle className="h-3.5 w-3.5" /> Couldn't log the alert to the server — 108 still works.
             </p>
           )}
-          <a
-            href={`https://maps.google.com/?daddr=${TRAUMA_CENTER.lat},${TRAUMA_CENTER.lng}&saddr=${coords.lat},${coords.lng}`}
-            target="_blank"
-            rel="noreferrer"
-            className="mt-3 flex items-center justify-center gap-2 rounded-md bg-white px-4 py-2.5 text-sm font-semibold text-red-800 hover:bg-red-50"
-          >
-            <Navigation className="h-4 w-4" /> Get directions
-          </a>
         </div>
+
+        <section className="mt-4 rounded-xl border border-red-400/30 bg-red-900/50 p-4">
+          <p className="flex items-center gap-2 text-xs font-medium uppercase tracking-wide text-red-300">
+            <ShieldAlert className="h-3.5 w-3.5" /> Alert a nearby hospital
+          </p>
+          <p className="mt-2 text-xs leading-5 text-red-100/80">
+            Available partner hospitals are sorted by distance from your current location.
+          </p>
+          <button
+            onClick={() => dispatchNearbyHospitalAlerts()}
+            disabled={batchSending || hospitalSearchLoading || hospitalCandidates.length === 0}
+            className="mt-3 flex w-full items-center justify-center gap-2 rounded-md bg-red-600 px-4 py-2.5 text-sm font-bold text-white hover:bg-red-500 disabled:bg-stone-500"
+          >
+            {batchSending ? <Loader2 className="h-4 w-4 animate-spin" /> : <ShieldAlert className="h-4 w-4" />}
+            {batchSending ? "Sending alerts..." : "Send Alert to Nearby Available Hospitals"}
+          </button>
+          <button
+            onClick={() => setHospitalSearchAttempt((attempt) => attempt + 1)}
+            disabled={hospitalSearchLoading}
+            className="mt-2 w-full rounded-md border border-red-300/40 px-4 py-2 text-xs font-semibold text-red-100 hover:bg-red-900 disabled:opacity-60"
+          >
+            Refresh available hospital list
+          </button>
+          {hospitalSearchLoading && (
+            <p className="mt-3 flex items-center gap-2 text-sm text-red-100" role="status">
+              <Loader2 className="h-4 w-4 animate-spin" /> Finding nearby hospitals...
+            </p>
+          )}
+          {hospitalSearchError && (
+            <p className="mt-3 text-xs text-amber-200" role="alert">{hospitalSearchError}</p>
+          )}
+          {hospitalSearchError && (
+            <button
+              onClick={() => setHospitalSearchAttempt((attempt) => attempt + 1)}
+              disabled={hospitalSearchLoading}
+              className="mt-2 rounded-md border border-red-300/40 px-3 py-1.5 text-xs font-semibold text-red-100 hover:bg-red-900 disabled:opacity-60"
+            >
+              Retry hospital search
+            </button>
+          )}
+          {!hospitalSearchLoading && hospitalCandidates.length === 0 && (
+            <p className="mt-3 rounded-md bg-red-950/50 p-3 text-xs text-red-200">
+              No available nearby hospital was found. Call 108 for emergency assistance.
+            </p>
+          )}
+          {hospitalCandidates.length > 0 && (
+            <div className="mt-3 space-y-3">
+              {hospitalCandidates.slice(0, 3).map((hospital) => {
+                const hospitalId = String(hospital.id || hospital._id || hospital.hospitalId || "");
+                const alertState = hospitalAlertStates[hospitalId];
+                const destination = hospital.lat != null && hospital.lng != null
+                  ? `${hospital.lat},${hospital.lng}`
+                  : hospital.address || hospital.name;
+                return (
+                  <div key={hospitalId || hospital.name} className="rounded-lg border border-red-300/20 bg-red-950/40 p-3">
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <p className="font-semibold text-white">{hospital.name}</p>
+                        <p className="mt-1 text-xs text-red-200">
+                          {hospital.distance} · ~{hospital.eta_minutes} min estimated drive{hospital.address ? ` · ${hospital.address}` : ""}
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        <a
+                          href={`https://maps.google.com/?daddr=${encodeURIComponent(destination)}&saddr=${coords.lat},${coords.lng}`}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="flex items-center gap-1 rounded-md bg-white px-3 py-2 text-xs font-semibold text-red-800 hover:bg-red-50"
+                        >
+                          <Navigation className="h-3.5 w-3.5" /> Get directions
+                        </a>
+                        <button
+                          onClick={() => sendHospitalAlert(hospital)}
+                          disabled={!hospitalId || alertState?.status === "sending" || alertState?.status === "sent"}
+                          className="flex items-center gap-1 rounded-md bg-red-600 px-3 py-2 text-xs font-semibold text-white hover:bg-red-500 disabled:bg-stone-500"
+                        >
+                          {alertState?.status === "sending" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ShieldAlert className="h-3.5 w-3.5" />}
+                          {alertState?.status === "sending" ? "Sending..." : alertState?.status === "sent" ? "Alert sent" : alertState?.status === "error" ? "Retry Alert" : "Alert Hospital"}
+                        </button>
+                      </div>
+                    </div>
+                    {alertState?.status === "sending" && (
+                      <p className="mt-2 text-xs text-amber-200" role="status">Sending emergency alert to {alertState.hospitalName || hospital.name}...</p>
+                    )}
+                    {alertState?.status === "sent" && (
+                      <p className="mt-2 text-xs text-emerald-300" role="status">
+                        Emergency alert sent to {alertState.hospitalName || hospital.name} · Alert ID: #{alertState.alertId}
+                      </p>
+                    )}
+                    {alertState?.status === "error" && (
+                      <p className="mt-2 text-xs text-red-200" role="alert">{alertState.error}</p>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
 
         {/* Broadcast */}
         <div className="mt-4 rounded-xl border border-red-400/30 bg-red-900/50 p-4">

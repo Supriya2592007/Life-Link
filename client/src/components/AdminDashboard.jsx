@@ -62,6 +62,8 @@ export default function AdminDashboard({ users, requests, onLogout }) {
   const [editingId, setEditingId] = useState(null);
   const [added, setAdded] = useState(false);
   const [credentials, setCredentials] = useState(null);
+  const [staffBackfill, setStaffBackfill] = useState(null);
+  const [backfillingStaff, setBackfillingStaff] = useState(false);
   const [error, setError] = useState("");
   const [doctorForm, setDoctorForm] = useState(emptyDoctorForm);
   const [doctors, setDoctors] = useState([]);
@@ -124,6 +126,24 @@ export default function AdminDashboard({ users, requests, onLogout }) {
     }
   };
 
+  const backfillHospitalStaff = async () => {
+    setBackfillingStaff(true);
+    setError("");
+    try {
+      const response = await fetch("/api/admin/hospitals/staff/backfill", {
+        method: "POST",
+        headers: adminHeaders(),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || "Could not repair hospital staff accounts.");
+      setStaffBackfill(data);
+    } catch (err) {
+      setError(err.message || "Could not repair hospital staff accounts.");
+    } finally {
+      setBackfillingStaff(false);
+    }
+  };
+
   const submitHospital = async () => {
     if (!hospitalForm.name.trim() || !hospitalForm.address.trim() || !hospitalForm.lat || !hospitalForm.lng) return;
     if (!editingId && (!hospitalForm.staffEmail.trim() || !hospitalForm.temporaryPassword)) {
@@ -160,7 +180,7 @@ export default function AdminDashboard({ users, requests, onLogout }) {
     try {
       const response = await fetch(editingId ? `/api/hospitals/${editingId}` : "/api/hospitals", {
         method: editingId ? "PUT" : "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: adminHeaders(),
         body: JSON.stringify(payload),
       });
       const responseData = await response.json().catch(() => null);
@@ -270,12 +290,40 @@ export default function AdminDashboard({ users, requests, onLogout }) {
 
         {/* Add a hospital */}
         <div className="mt-8 rounded-xl border border-emerald-100 bg-white p-5 shadow-sm shadow-emerald-900/5">
-          <h2 className="mb-3 flex items-center gap-2 text-sm font-semibold text-stone-800">
-            <Plus className="h-4 w-4 text-emerald-700" /> Add a hospital
-          </h2>
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+            <h2 className="flex items-center gap-2 text-sm font-semibold text-stone-800">
+              <Plus className="h-4 w-4 text-emerald-700" /> Add a hospital
+            </h2>
+            <button
+              type="button"
+              onClick={backfillHospitalStaff}
+              disabled={backfillingStaff}
+              className="rounded-md border border-emerald-200 px-3 py-1.5 text-xs font-semibold text-emerald-800 disabled:opacity-60"
+            >
+              {backfillingStaff ? "Repairing staff accounts..." : "Repair partner hospital logins"}
+            </button>
+          </div>
           <p className="mb-4 text-xs text-stone-500">
             New hospitals appear immediately in users' "Find Care" directory, ready for appointment booking.
           </p>
+          {staffBackfill && (
+            <div className="mb-4 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-900" role="status">
+              <p className="font-semibold">
+                Hospital staff accounts linked: {staffBackfill.linked}; created: {staffBackfill.created}.
+              </p>
+              {staffBackfill.missing_credentials > 0 && (
+                <p className="mt-1">{staffBackfill.missing_credentials} hospital(s) still need a contact email or password.</p>
+              )}
+              {staffBackfill.credentials?.map((item) => (
+                <p key={item.email} className="mt-2 break-all">
+                  {item.hospitalName}: <span className="font-mono">{item.email}</span> / <span className="font-mono">{item.temporaryPassword}</span>
+                </p>
+              ))}
+              {staffBackfill.credentials?.length > 0 && (
+                <p className="mt-2 font-medium">Share these one-time credentials securely with the corresponding hospitals.</p>
+              )}
+            </div>
+          )}
           {error && <p className="mb-3 rounded-md bg-red-50 p-2 text-xs text-red-700">{error}</p>}
           <div
             className="grid grid-cols-1 gap-3 sm:grid-cols-2"

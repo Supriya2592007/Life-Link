@@ -188,7 +188,7 @@ export default function App() {
     );
   }
 
-  if (currentUser?.role === "hospital") {
+  if (currentUser?.role === "hospital" || currentUser?.role === "hospital_staff") {
     return <HospitalDashboardScreen currentUser={currentUser} onLogout={handleLogout} />;
   }
 

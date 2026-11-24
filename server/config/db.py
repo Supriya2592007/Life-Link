@@ -2,6 +2,7 @@ import os
 from datetime import datetime
 from motor.motor_asyncio import AsyncIOMotorClient
 from dotenv import load_dotenv
+from services.hospital_staff import backfill_hospital_staff_accounts
 
 load_dotenv()
 
@@ -46,6 +47,12 @@ async def init_db():
     await db.chats.create_index([("doctorId", 1), ("status", 1), ("updated_at", -1)])
     await db.doctors.create_index("email", unique=True)
     await db.users.update_many({"credits": {"$exists": False}}, {"$set": {"credits": 50}})
+    staff_accounts = await backfill_hospital_staff_accounts(db)
+    print(
+        "[HOSPITAL STAFF] "
+        f"linked={staff_accounts['linked']} created={staff_accounts['created']} "
+        f"missing_credentials={staff_accounts['missing_credentials']}"
+    )
     await db.doctors.update_one(
         {"email": "doctor@lifelink.com"},
         {"$setOnInsert": {
